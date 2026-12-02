@@ -11,9 +11,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -60,6 +62,11 @@ namespace
 {
 
 using json = nlohmann::json;
+
+inline bool HasKey(const json& obj, const char* key)
+{
+	return obj.is_object() && obj.find(key) != obj.end();
+}
 
 struct PadOverride
 {
@@ -355,7 +362,7 @@ bool ApplyPadJson(const json& pad_json, GCPadStatus& out_pad, std::string& err)
 	out_pad.substickY = GCPadStatus::C_STICK_CENTER_Y;
 	out_pad.err = PAD_ERR_NONE;
 
-	if (pad_json.contains("buttons"))
+	if (HasKey(pad_json, "buttons"))
 	{
 		const json& btns = pad_json["buttons"];
 		if (!btns.is_array())
@@ -394,17 +401,17 @@ bool ApplyPadJson(const json& pad_json, GCPadStatus& out_pad, std::string& err)
 		}
 	}
 
-	if (pad_json.contains("stick_x"))
+	if (HasKey(pad_json, "stick_x"))
 		out_pad.stickX = ClampU8(pad_json["stick_x"].get<int>());
-	if (pad_json.contains("stick_y"))
+	if (HasKey(pad_json, "stick_y"))
 		out_pad.stickY = ClampU8(pad_json["stick_y"].get<int>());
-	if (pad_json.contains("c_x"))
+	if (HasKey(pad_json, "c_x"))
 		out_pad.substickX = ClampU8(pad_json["c_x"].get<int>());
-	if (pad_json.contains("c_y"))
+	if (HasKey(pad_json, "c_y"))
 		out_pad.substickY = ClampU8(pad_json["c_y"].get<int>());
-	if (pad_json.contains("trigger_l"))
+	if (HasKey(pad_json, "trigger_l"))
 		out_pad.triggerLeft = ClampU8(pad_json["trigger_l"].get<int>());
-	if (pad_json.contains("trigger_r"))
+	if (HasKey(pad_json, "trigger_r"))
 		out_pad.triggerRight = ClampU8(pad_json["trigger_r"].get<int>());
 
 	if ((out_pad.button & PAD_TRIGGER_L) && out_pad.triggerLeft == 0)
@@ -470,12 +477,12 @@ bool StepFramesInternal(int frames, int& out_advanced, int timeout_ms = 60000)
 json HandleCommand(const json& req, bool& out_should_quit)
 {
 	out_should_quit = false;
-	json id_val = req.contains("id") ? req["id"] : json(nullptr);
-	if (!req.contains("cmd") || !req["cmd"].is_string())
+	json id_val = HasKey(req, "id") ? req["id"] : json(nullptr);
+	if (!HasKey(req, "cmd") || !req["cmd"].is_string())
 		return MakeErr(id_val, "bad_request", "Missing string field 'cmd'.");
 
 	std::string cmd = req["cmd"].get<std::string>();
-	json args = (req.contains("args") && req["args"].is_object()) ? req["args"] : json::object();
+	json args = (HasKey(req, "args") && req["args"].is_object()) ? req["args"] : json::object();
 
 	if (cmd == "ping")
 	{
@@ -530,7 +537,7 @@ json HandleCommand(const json& req, bool& out_should_quit)
 			return MakeErr(id_val, "bad_args", "'port' must be in 0..3.");
 		GCPadStatus pad = {};
 		std::string err;
-		const json& pad_json = args.contains("pad") ? args["pad"] : args;
+		const json& pad_json = HasKey(args, "pad") ? args["pad"] : args;
 		if (!ApplyPadJson(pad_json, pad, err))
 			return MakeErr(id_val, "bad_args", err);
 		{
@@ -556,7 +563,7 @@ json HandleCommand(const json& req, bool& out_should_quit)
 
 	if (cmd == "screenshot")
 	{
-		if (!args.contains("path") || !args["path"].is_string())
+		if (!HasKey(args, "path") || !args["path"].is_string())
 			return MakeErr(id_val, "bad_args", "'path' must be a non-empty string.");
 		std::string path = args["path"].get<std::string>();
 		if (path.empty())
@@ -623,7 +630,7 @@ json HandleCommand(const json& req, bool& out_should_quit)
 
 	if (cmd == "read_mem")
 	{
-		if (!args.contains("addr"))
+		if (!HasKey(args, "addr"))
 			return MakeErr(id_val, "bad_args", "Missing 'addr'.");
 		u32 addr = 0;
 		std::string err;
@@ -646,7 +653,7 @@ json HandleCommand(const json& req, bool& out_should_quit)
 
 	if (cmd == "write_mem")
 	{
-		if (!args.contains("addr") || !args.contains("hex") || !args["hex"].is_string())
+		if (!HasKey(args, "addr") || !HasKey(args, "hex") || !args["hex"].is_string())
 			return MakeErr(id_val, "bad_args", "'addr' and hex string 'hex' are required.");
 		u32 addr = 0;
 		std::string err;
@@ -677,7 +684,7 @@ json HandleCommand(const json& req, bool& out_should_quit)
 	{
 		if (!WaitUntilCoreReady(10000))
 			return MakeErr(id_val, "not_ready", "Emulation core is not ready.");
-		if (!args.contains("addr") || !args.contains("value"))
+		if (!HasKey(args, "addr") || !HasKey(args, "value"))
 			return MakeErr(id_val, "bad_args", "'addr' and 'value' are required.");
 
 		u32 addr = 0;
@@ -697,7 +704,7 @@ json HandleCommand(const json& req, bool& out_should_quit)
 
 		u64 mask = 0xFFFFFFFFFFFFFFFFULL;
 		bool has_mask = false;
-		if (args.contains("mask") && !args["mask"].is_null())
+		if (HasKey(args, "mask") && !args["mask"].is_null())
 		{
 			if (!ParseU64Arg(args["mask"], mask, err))
 				return MakeErr(id_val, "bad_args", err);
@@ -769,7 +776,7 @@ json HandleCommand(const json& req, bool& out_should_quit)
 	{
 		if (!WaitUntilCoreReady(10000))
 			return MakeErr(id_val, "not_ready", "Emulation core is not ready.");
-		if (!args.contains("path") || !args["path"].is_string())
+		if (!HasKey(args, "path") || !args["path"].is_string())
 			return MakeErr(id_val, "bad_args", "'path' must be a string.");
 		std::string path = args["path"].get<std::string>();
 		if (!File::Exists(path))
