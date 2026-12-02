@@ -47,8 +47,10 @@ void Init()
 	{
 		g_Channels[0]->AddDevice(Movie::IsUsingMemcard(0) ? EXIDEVICE_MEMORYCARD : EXIDEVICE_NONE,
 			0);  // SlotA
-		g_Channels[1]->AddDevice(Movie::IsUsingMemcard(1) ? EXIDEVICE_MEMORYCARD : EXIDEVICE_NONE,
-			0);  // SlotB
+		TEXIDevices slot_b = SConfig::GetInstance().m_EXIDevice[1] == EXIDEVICE_SLIPPI
+			? EXIDEVICE_SLIPPI
+			: (Movie::IsUsingMemcard(1) ? EXIDEVICE_MEMORYCARD : EXIDEVICE_NONE);
+		g_Channels[1]->AddDevice(slot_b, 0);  // SlotB
 	}
 	else
 	{

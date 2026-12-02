@@ -13,6 +13,8 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -67,6 +69,75 @@ inline bool HasKey(const json& obj, const char* key)
 	return obj.is_object() && obj.find(key) != obj.end();
 }
 
+bool GetIntArg(const json& obj, const char* key, int default_val, int& out_val, std::string& err)
+{
+	if (!HasKey(obj, key))
+	{
+		out_val = default_val;
+		return true;
+	}
+	const json& v = obj[key];
+	if (v.is_number_integer() || v.is_number_unsigned())
+	{
+		s64 raw = v.get<s64>();
+		if (raw < std::numeric_limits<int>::min() || raw > std::numeric_limits<int>::max())
+		{
+			err = std::string("'") + key + "' integer out of range.";
+			return false;
+		}
+		out_val = static_cast<int>(raw);
+		return true;
+	}
+	if (v.is_number_float())
+	{
+		double raw = v.get<double>();
+		if (raw < static_cast<double>(std::numeric_limits<int>::min()) ||
+		    raw > static_cast<double>(std::numeric_limits<int>::max()))
+		{
+			err = std::string("'") + key + "' number out of range.";
+			return false;
+		}
+		out_val = static_cast<int>(raw);
+		return true;
+	}
+	err = std::string("'") + key + "' must be an integer.";
+	return false;
+}
+
+bool GetBoolArg(const json& obj, const char* key, bool default_val, bool& out_val, std::string& err)
+{
+	if (!HasKey(obj, key))
+	{
+		out_val = default_val;
+		return true;
+	}
+	const json& v = obj[key];
+	if (!v.is_boolean())
+	{
+		err = std::string("'") + key + "' must be a boolean.";
+		return false;
+	}
+	out_val = v.get<bool>();
+	return true;
+}
+
+bool GetStringArg(const json& obj, const char* key, const std::string& default_val, std::string& out_val, std::string& err)
+{
+	if (!HasKey(obj, key))
+	{
+		out_val = default_val;
+		return true;
+	}
+	const json& v = obj[key];
+	if (!v.is_string())
+	{
+		err = std::string("'") + key + "' must be a string.";
+		return false;
+	}
+	out_val = v.get<std::string>();
+	return true;
+}
+
 struct PadOverride
 {
 	bool active = false;
@@ -106,7 +177,7 @@ std::thread s_server_thread;
 std::atomic<u64> s_frame_count{0};
 std::atomic<int> s_step_remaining{0};
 int s_step_total = 0;
-int s_step_advanced = 0;
+std::atomic<int> s_step_advanced{0};
 std::atomic<bool> s_want_frame_cache{false};
 std::atomic<bool> s_screenshot_armed{false};
 
@@ -315,12 +386,12 @@ bool EvalWaitOp(u64 actual, u64 target, const std::string& op)
 
 bool RunOnHostAndWait(std::function<void()> fn, int timeout_ms = 5000)
 {
-	Common::Event done;
-	Core::QueueHostJob([&fn, &done]() {
+	auto done = std::make_shared<Common::Event>();
+	Core::QueueHostJob([fn = std::move(fn), done]() {
 		fn();
-		done.Set();
+		done->Set();
 	}, true);
-	return done.WaitFor(std::chrono::milliseconds(timeout_ms));
+	return done->WaitFor(std::chrono::milliseconds(timeout_ms));
 }
 
 bool WaitUntilCoreReady(int timeout_ms = 20000)
@@ -399,18 +470,27 @@ bool ApplyPadJson(const json& pad_json, GCPadStatus& out_pad, std::string& err)
 		}
 	}
 
-	if (HasKey(pad_json, "stick_x"))
-		out_pad.stickX = ClampU8(pad_json["stick_x"].get<int>());
-	if (HasKey(pad_json, "stick_y"))
-		out_pad.stickY = ClampU8(pad_json["stick_y"].get<int>());
-	if (HasKey(pad_json, "c_x"))
-		out_pad.substickX = ClampU8(pad_json["c_x"].get<int>());
-	if (HasKey(pad_json, "c_y"))
-		out_pad.substickY = ClampU8(pad_json["c_y"].get<int>());
-	if (HasKey(pad_json, "trigger_l"))
-		out_pad.triggerLeft = ClampU8(pad_json["trigger_l"].get<int>());
-	if (HasKey(pad_json, "trigger_r"))
-		out_pad.triggerRight = ClampU8(pad_json["trigger_r"].get<int>());
+	int stick_x = GCPadStatus::MAIN_STICK_CENTER_X;
+	int stick_y = GCPadStatus::MAIN_STICK_CENTER_Y;
+	int c_x = GCPadStatus::C_STICK_CENTER_X;
+	int c_y = GCPadStatus::C_STICK_CENTER_Y;
+	int trigger_l = 0;
+	int trigger_r = 0;
+	if (!GetIntArg(pad_json, "stick_x", stick_x, stick_x, err) ||
+	    !GetIntArg(pad_json, "stick_y", stick_y, stick_y, err) ||
+	    !GetIntArg(pad_json, "c_x", c_x, c_x, err) ||
+	    !GetIntArg(pad_json, "c_y", c_y, c_y, err) ||
+	    !GetIntArg(pad_json, "trigger_l", trigger_l, trigger_l, err) ||
+	    !GetIntArg(pad_json, "trigger_r", trigger_r, trigger_r, err))
+	{
+		return false;
+	}
+	out_pad.stickX = ClampU8(stick_x);
+	out_pad.stickY = ClampU8(stick_y);
+	out_pad.substickX = ClampU8(c_x);
+	out_pad.substickY = ClampU8(c_y);
+	out_pad.triggerLeft = ClampU8(trigger_l);
+	out_pad.triggerRight = ClampU8(trigger_r);
 
 	if ((out_pad.button & PAD_TRIGGER_L) && out_pad.triggerLeft == 0)
 		out_pad.triggerLeft = 255;
@@ -456,14 +536,14 @@ bool StepFramesInternal(int frames, int& out_advanced, int timeout_ms = 60000)
 	s_frame_cached_event.Reset();
 	s_step_done_event.Reset();
 	s_step_total = frames;
-	s_step_advanced = 0;
+	s_step_advanced.store(0);
 	s_step_remaining.store(frames);
 	if (frames <= 2)
 		s_want_frame_cache.store(true);
 
 	RunOnHostAndWait([]() { Core::SetState(Core::CORE_RUN); });
 	bool completed = s_step_done_event.WaitFor(std::chrono::milliseconds(timeout_ms));
-	out_advanced = s_step_advanced;
+	out_advanced = s_step_advanced.load();
 	if (!completed)
 	{
 		s_step_remaining.store(0);
@@ -518,7 +598,10 @@ json HandleCommand(const json& req, bool& out_should_quit)
 	{
 		if (!WaitUntilCoreReady(10000))
 			return MakeErr(id_val, "not_ready", "Emulation core is not ready.");
-		int frames = args.value("frames", 1);
+		int frames = 1;
+		std::string err;
+		if (!GetIntArg(args, "frames", 1, frames, err))
+			return MakeErr(id_val, "bad_args", err);
 		if (frames < 1)
 			return MakeErr(id_val, "bad_args", "'frames' must be >= 1.");
 		int advanced = 0;
@@ -530,11 +613,13 @@ json HandleCommand(const json& req, bool& out_should_quit)
 
 	if (cmd == "set_input")
 	{
-		int port = args.value("port", 0);
+		int port = 0;
+		std::string err;
+		if (!GetIntArg(args, "port", 0, port, err))
+			return MakeErr(id_val, "bad_args", err);
 		if (port < 0 || port > 3)
 			return MakeErr(id_val, "bad_args", "'port' must be in 0..3.");
 		GCPadStatus pad = {};
-		std::string err;
 		const json& pad_json = HasKey(args, "pad") ? args["pad"] : args;
 		if (!ApplyPadJson(pad_json, pad, err))
 			return MakeErr(id_val, "bad_args", err);
@@ -548,7 +633,10 @@ json HandleCommand(const json& req, bool& out_should_quit)
 
 	if (cmd == "clear_input")
 	{
-		int port = args.value("port", 0);
+		int port = 0;
+		std::string err;
+		if (!GetIntArg(args, "port", 0, port, err))
+			return MakeErr(id_val, "bad_args", err);
 		if (port < 0 || port > 3)
 			return MakeErr(id_val, "bad_args", "'port' must be in 0..3.");
 		{
@@ -584,6 +672,7 @@ json HandleCommand(const json& req, bool& out_should_quit)
 		}
 
 		// If no frame has been captured yet (e.g. boot frame 0 before any step), arm capture and step.
+		int screenshot_advanced = 0;
 		for (int attempt = 0; attempt < 2 && !cached; ++attempt)
 		{
 			s_frame_cached_event.Reset();
@@ -591,6 +680,7 @@ json HandleCommand(const json& req, bool& out_should_quit)
 			s_want_frame_cache.store(true);
 			int adv = 0;
 			StepFramesInternal(1, adv, 10000);
+			screenshot_advanced += adv;
 			s_frame_cached_event.WaitFor(std::chrono::milliseconds(500));
 			s_screenshot_armed.store(false);
 			std::lock_guard<std::mutex> lk(s_frame_mutex);
@@ -614,14 +704,26 @@ json HandleCommand(const json& req, bool& out_should_quit)
 				return MakeErr(id_val, "screenshot_failed", "Cached frame buffer is empty.");
 			if (!TextureToPng(pixels.data(), w * 4, path, w, h, false, bgra))
 				return MakeErr(id_val, "screenshot_failed", "TextureToPng failed writing " + path);
-			return MakeOk(id_val, {{"path", path}, {"frame", s_frame_count.load()}, {"width", w}, {"height", h}});
+			return MakeOk(id_val, {
+				{"path", path},
+				{"frame", s_frame_count.load()},
+				{"width", w},
+				{"height", h},
+				{"advanced", screenshot_advanced},
+			});
 		}
 
 		if (g_renderer != nullptr)
 		{
 			g_renderer->SaveScreenshot(path, true);
 			if (File::Exists(path))
-				return MakeOk(id_val, {{"path", path}, {"frame", s_frame_count.load()}});
+			{
+				return MakeOk(id_val, {
+					{"path", path},
+					{"frame", s_frame_count.load()},
+					{"advanced", screenshot_advanced},
+				});
+			}
 		}
 		return MakeErr(id_val, "screenshot_failed", "No rendered framebuffer available to capture.");
 	}
@@ -634,7 +736,9 @@ json HandleCommand(const json& req, bool& out_should_quit)
 		std::string err;
 		if (!ParseAddressArg(args["addr"], addr, err))
 			return MakeErr(id_val, "bad_args", err);
-		int size = args.value("size", 4);
+		int size = 4;
+		if (!GetIntArg(args, "size", 4, size, err))
+			return MakeErr(id_val, "bad_args", err);
 		if (size <= 0 || size > 65536)
 			return MakeErr(id_val, "bad_args", "'size' must be in 1..65536.");
 		u32 offset = 0;
@@ -693,7 +797,9 @@ json HandleCommand(const json& req, bool& out_should_quit)
 		if (!ParseU64Arg(args["value"], target_val, err))
 			return MakeErr(id_val, "bad_args", err);
 
-		int size = args.value("size", 4);
+		int size = 4;
+		if (!GetIntArg(args, "size", 4, size, err))
+			return MakeErr(id_val, "bad_args", err);
 		if (size != 1 && size != 2 && size != 4 && size != 8)
 			return MakeErr(id_val, "bad_args", "'size' must be 1, 2, 4, or 8 for wait_until.");
 		u32 offset = 0;
@@ -708,8 +814,12 @@ json HandleCommand(const json& req, bool& out_should_quit)
 				return MakeErr(id_val, "bad_args", err);
 			has_mask = true;
 		}
-		std::string op = args.value("op", std::string("eq"));
-		int max_frames = args.value("max_frames", 600);
+		std::string op;
+		if (!GetStringArg(args, "op", "eq", op, err))
+			return MakeErr(id_val, "bad_args", err);
+		int max_frames = 600;
+		if (!GetIntArg(args, "max_frames", 600, max_frames, err))
+			return MakeErr(id_val, "bad_args", err);
 		if (max_frames < 0)
 			max_frames = 0;
 
@@ -779,9 +889,12 @@ json HandleCommand(const json& req, bool& out_should_quit)
 		std::string path = args["path"].get<std::string>();
 		if (!File::Exists(path))
 			return MakeErr(id_val, "not_found", "Savestate file not found: " + path);
-		bool reapply_gecko = args.value("reapply_gecko", true);
+		bool reapply_gecko = true;
+		std::string err;
+		if (!GetBoolArg(args, "reapply_gecko", true, reapply_gecko, err))
+			return MakeErr(id_val, "bad_args", err);
 
-		RunOnHostAndWait([&path, reapply_gecko]() {
+		RunOnHostAndWait([path, reapply_gecko]() {
 			State::LoadAs(path);
 			State::Flush();
 			if (reapply_gecko)
@@ -999,7 +1112,7 @@ void OnFrameEnd(bool /*video_update*/)
 	if (rem > 0)
 	{
 		rem = --s_step_remaining;
-		++s_step_advanced;
+		s_step_advanced.fetch_add(1);
 		if (rem > 0 && rem <= 2)
 			s_want_frame_cache.store(true);
 		if (rem == 0)
