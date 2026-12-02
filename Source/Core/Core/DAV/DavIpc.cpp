@@ -6,16 +6,15 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <exception>
 #include <functional>
 #include <mutex>
 #include <sstream>
-#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -204,23 +203,21 @@ bool ParseAddressArg(const json& val, u32& out_addr, std::string& err)
 	if (val.is_string())
 	{
 		std::string s = val.get<std::string>();
-		try
+		if (s.empty() || s[0] == '-')
 		{
-			size_t idx = 0;
-			unsigned long parsed = std::stoul(s, &idx, 0);
-			if (idx != s.size() || parsed > 0xFFFFFFFFUL)
-			{
-				err = "Invalid address string: " + s;
-				return false;
-			}
-			out_addr = static_cast<u32>(parsed);
-			return true;
-		}
-		catch (const std::exception&)
-		{
-			err = "Failed to parse address string: " + s;
+			err = "Invalid address string: " + s;
 			return false;
 		}
+		errno = 0;
+		char* endptr = nullptr;
+		unsigned long long parsed = std::strtoull(s.c_str(), &endptr, 0);
+		if (errno != 0 || endptr == s.c_str() || *endptr != '\0' || parsed > 0xFFFFFFFFULL)
+		{
+			err = "Invalid address string: " + s;
+			return false;
+		}
+		out_addr = static_cast<u32>(parsed);
+		return true;
 	}
 	err = "'addr' must be a hex string or unsigned integer.";
 	return false;
@@ -241,22 +238,21 @@ bool ParseU64Arg(const json& val, u64& out_val, std::string& err)
 	if (val.is_string())
 	{
 		std::string s = val.get<std::string>();
-		try
+		if (s.empty())
 		{
-			size_t idx = 0;
-			out_val = std::stoull(s, &idx, 0);
-			if (idx != s.size())
-			{
-				err = "Invalid numeric string: " + s;
-				return false;
-			}
-			return true;
-		}
-		catch (const std::exception&)
-		{
-			err = "Failed to parse integer value: " + s;
+			err = "Empty integer value.";
 			return false;
 		}
+		errno = 0;
+		char* endptr = nullptr;
+		unsigned long long parsed = std::strtoull(s.c_str(), &endptr, 0);
+		if (errno != 0 || endptr == s.c_str() || *endptr != '\0')
+		{
+			err = "Invalid numeric string: " + s;
+			return false;
+		}
+		out_val = static_cast<u64>(parsed);
+		return true;
 	}
 	err = "Expected integer value.";
 	return false;
@@ -372,6 +368,8 @@ bool ApplyPadJson(const json& pad_json, GCPadStatus& out_pad, std::string& err)
 		}
 		for (const auto& item : btns)
 		{
+			if (!item.is_string())
+				continue;
 			std::string name = item.get<std::string>();
 			std::transform(name.begin(), name.end(), name.begin(), ::toupper);
 			if (name == "START" || name == "PAUSE")
@@ -867,14 +865,14 @@ void ServeClient(dav_socket_t client_sock)
 
 			json resp;
 			bool should_quit = false;
-			try
+			json req = json::parse(line, nullptr, false);
+			if (req.is_discarded() || !req.is_object())
 			{
-				json req = json::parse(line);
-				resp = HandleCommand(req, should_quit);
+				resp = MakeErr(nullptr, "bad_json", "Invalid JSON request object.");
 			}
-			catch (const std::exception& exc)
+			else
 			{
-				resp = MakeErr(nullptr, "bad_json", exc.what());
+				resp = HandleCommand(req, should_quit);
 			}
 
 			if (!SendAll(client_sock, resp.dump() + "\n"))
