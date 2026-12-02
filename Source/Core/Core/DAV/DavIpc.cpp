@@ -1,0 +1,1099 @@
+// Copyright 2026 Davoo / Ishiiruka_davoo Contributors
+// Licensed under GPLv2+
+
+#include "Core/DAV/DavIpc.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+using dav_socket_t = SOCKET;
+static constexpr dav_socket_t DAV_INVALID_SOCKET = INVALID_SOCKET;
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+using dav_socket_t = int;
+static constexpr dav_socket_t DAV_INVALID_SOCKET = -1;
+#endif
+
+#include <json.hpp>
+
+#include "Common/Common.h"
+#include "Common/Event.h"
+#include "Common/FileUtil.h"
+#include "Common/Logging/Log.h"
+#include "Common/StringUtil.h"
+#include "Common/Thread.h"
+#include "Core/ConfigManager.h"
+#include "Core/Core.h"
+#include "Core/GeckoCode.h"
+#include "Core/HW/CPU.h"
+#include "Core/HW/Memmap.h"
+#include "Core/Host.h"
+#include "Core/Movie.h"
+#include "Core/PowerPC/JitInterface.h"
+#include "Core/PowerPC/PowerPC.h"
+#include "Core/State.h"
+#include "InputCommon/GCPadStatus.h"
+#include "VideoCommon/ImageWrite.h"
+#include "VideoCommon/RenderBase.h"
+
+namespace DAV
+{
+namespace
+{
+
+using json = nlohmann::json;
+
+struct PadOverride
+{
+	bool active = false;
+	GCPadStatus pad = {};
+};
+
+struct DavEventItem
+{
+	u64 frame = 0;
+	std::string type;
+	std::string text;
+};
+
+struct WaitUntilState
+{
+	bool active = false;
+	bool matched = false;
+	u32 mem1_offset = 0;
+	int size = 4;
+	u64 mask = 0xFFFFFFFFFFFFFFFFULL;
+	bool has_mask = false;
+	u64 target_value = 0;
+	u64 last_value = 0;
+	std::string op = "eq";
+	int max_frames = 600;
+	int advanced = 0;
+};
+
+constexpr size_t MAX_EVENT_QUEUE = 512;
+
+std::atomic<bool> s_running{false};
+std::atomic<u16> s_port{0};
+std::atomic<dav_socket_t> s_listen_sock{DAV_INVALID_SOCKET};
+std::atomic<dav_socket_t> s_client_sock{DAV_INVALID_SOCKET};
+std::thread s_server_thread;
+
+std::atomic<u64> s_frame_count{0};
+std::atomic<int> s_step_remaining{0};
+int s_step_total = 0;
+int s_step_advanced = 0;
+std::atomic<bool> s_want_frame_cache{false};
+std::atomic<bool> s_screenshot_armed{false};
+
+Common::Event s_step_done_event;
+Common::Event s_wait_done_event;
+Common::Event s_frame_cached_event;
+
+std::mutex s_pad_mutex;
+PadOverride s_pad_overrides[4];
+
+std::mutex s_wait_mutex;
+WaitUntilState s_wait_state;
+
+std::mutex s_frame_mutex;
+bool s_has_cached_frame = false;
+int s_cached_w = 0;
+int s_cached_h = 0;
+bool s_cached_bgra = false;
+std::vector<u8> s_cached_pixels;
+
+std::mutex s_event_mutex;
+std::deque<DavEventItem> s_events;
+
+std::mutex s_server_url_mutex;
+std::string s_slippi_server_override;
+
+void CloseSocket(dav_socket_t sock)
+{
+	if (sock == DAV_INVALID_SOCKET)
+		return;
+#ifdef _WIN32
+	closesocket(sock);
+#else
+	close(sock);
+#endif
+}
+
+std::string BytesToHex(const u8* data, size_t len)
+{
+	static const char kHex[] = "0123456789abcdef";
+	std::string out;
+	out.reserve(len * 2);
+	for (size_t i = 0; i < len; ++i)
+	{
+		out.push_back(kHex[(data[i] >> 4) & 0xF]);
+		out.push_back(kHex[data[i] & 0xF]);
+	}
+	return out;
+}
+
+bool ParseHexString(const std::string& raw, std::vector<u8>& out, std::string& err)
+{
+	std::string s = raw;
+	if (s.size() >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+		s = s.substr(2);
+	if (s.empty() || (s.size() % 2) != 0)
+	{
+		err = "Hex payload must have a non-empty even number of hex characters.";
+		return false;
+	}
+	out.clear();
+	out.reserve(s.size() / 2);
+	for (size_t i = 0; i < s.size(); i += 2)
+	{
+		char hi = s[i];
+		char lo = s[i + 1];
+		if (!std::isxdigit(static_cast<unsigned char>(hi)) || !std::isxdigit(static_cast<unsigned char>(lo)))
+		{
+			err = "Hex payload contains non-hex characters.";
+			return false;
+		}
+		unsigned int val = 0;
+		std::stringstream ss;
+		ss << std::hex << s.substr(i, 2);
+		ss >> val;
+		out.push_back(static_cast<u8>(val & 0xFF));
+	}
+	return true;
+}
+
+bool ParseAddressArg(const json& val, u32& out_addr, std::string& err)
+{
+	if (val.is_number_unsigned() || val.is_number_integer())
+	{
+		s64 signed_val = val.get<s64>();
+		if (signed_val < 0 || signed_val > 0xFFFFFFFFLL)
+		{
+			err = "Address integer out of 32-bit range.";
+			return false;
+		}
+		out_addr = static_cast<u32>(signed_val);
+		return true;
+	}
+	if (val.is_string())
+	{
+		std::string s = val.get<std::string>();
+		try
+		{
+			size_t idx = 0;
+			unsigned long parsed = std::stoul(s, &idx, 0);
+			if (idx != s.size() || parsed > 0xFFFFFFFFUL)
+			{
+				err = "Invalid address string: " + s;
+				return false;
+			}
+			out_addr = static_cast<u32>(parsed);
+			return true;
+		}
+		catch (const std::exception&)
+		{
+			err = "Failed to parse address string: " + s;
+			return false;
+		}
+	}
+	err = "'addr' must be a hex string or unsigned integer.";
+	return false;
+}
+
+bool ParseU64Arg(const json& val, u64& out_val, std::string& err)
+{
+	if (val.is_boolean())
+	{
+		out_val = val.get<bool>() ? 1ULL : 0ULL;
+		return true;
+	}
+	if (val.is_number_unsigned() || val.is_number_integer())
+	{
+		out_val = static_cast<u64>(val.get<s64>());
+		return true;
+	}
+	if (val.is_string())
+	{
+		std::string s = val.get<std::string>();
+		try
+		{
+			size_t idx = 0;
+			out_val = std::stoull(s, &idx, 0);
+			if (idx != s.size())
+			{
+				err = "Invalid numeric string: " + s;
+				return false;
+			}
+			return true;
+		}
+		catch (const std::exception&)
+		{
+			err = "Failed to parse integer value: " + s;
+			return false;
+		}
+	}
+	err = "Expected integer value.";
+	return false;
+}
+
+bool ValidateMem1Range(u32 addr, size_t size, u32& out_offset, std::string& err)
+{
+	if (!Memory::IsInitialized() || Memory::m_pRAM == nullptr)
+	{
+		err = "MEM1 is not initialized yet.";
+		return false;
+	}
+	if (size == 0)
+	{
+		err = "Memory access size must be > 0.";
+		return false;
+	}
+	// Accept cached 0x80xxxxxx, uncached 0xC0xxxxxx, or physical 0x00xxxxxx addresses in MEM1.
+	u32 top = addr & 0xE0000000u;
+	if (addr >= 0x80000000u && top != 0x80000000u && top != 0xC0000000u)
+	{
+		err = StringFromFormat("Address 0x%08X is outside GameCube MEM1.", addr);
+		return false;
+	}
+	u32 offset = addr & 0x1FFFFFFFu;
+	if (offset >= Memory::REALRAM_SIZE || size > static_cast<size_t>(Memory::REALRAM_SIZE - offset))
+	{
+		err = StringFromFormat("Address 0x%08X + %zu bytes exceeds MEM1 bounds.", addr, size);
+		return false;
+	}
+	out_offset = offset;
+	return true;
+}
+
+u64 ReadMemBigEndianUint(u32 offset, int size)
+{
+	const u8* ptr = Memory::m_pRAM + offset;
+	u64 val = 0;
+	for (int i = 0; i < size; ++i)
+		val = (val << 8) | ptr[i];
+	return val;
+}
+
+bool EvalWaitOp(u64 actual, u64 target, const std::string& op)
+{
+	if (op == "eq")
+		return actual == target;
+	if (op == "ne")
+		return actual != target;
+	if (op == "lt")
+		return actual < target;
+	if (op == "lte")
+		return actual <= target;
+	if (op == "gt")
+		return actual > target;
+	if (op == "gte")
+		return actual >= target;
+	return actual == target;
+}
+
+bool RunOnHostAndWait(std::function<void()> fn, int timeout_ms = 5000)
+{
+	Common::Event done;
+	Core::QueueHostJob([&fn, &done]() {
+		fn();
+		done.Set();
+	}, true);
+	return done.WaitFor(std::chrono::milliseconds(timeout_ms));
+}
+
+bool WaitUntilCoreReady(int timeout_ms = 20000)
+{
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	while (s_running.load() && std::chrono::steady_clock::now() < deadline)
+	{
+		if (Core::IsRunningAndStarted() && Memory::IsInitialized())
+			return true;
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	return Core::IsRunningAndStarted() && Memory::IsInitialized();
+}
+
+u8 ClampU8(int v)
+{
+	if (v < 0)
+		return 0;
+	if (v > 255)
+		return 255;
+	return static_cast<u8>(v);
+}
+
+bool ApplyPadJson(const json& pad_json, GCPadStatus& out_pad, std::string& err)
+{
+	if (!pad_json.is_object())
+	{
+		err = "'pad' must be a JSON object.";
+		return false;
+	}
+	out_pad = {};
+	out_pad.stickX = GCPadStatus::MAIN_STICK_CENTER_X;
+	out_pad.stickY = GCPadStatus::MAIN_STICK_CENTER_Y;
+	out_pad.substickX = GCPadStatus::C_STICK_CENTER_X;
+	out_pad.substickY = GCPadStatus::C_STICK_CENTER_Y;
+	out_pad.err = PAD_ERR_NONE;
+
+	if (pad_json.contains("buttons"))
+	{
+		const json& btns = pad_json["buttons"];
+		if (!btns.is_array())
+		{
+			err = "'pad.buttons' must be an array.";
+			return false;
+		}
+		for (const auto& item : btns)
+		{
+			std::string name = item.get<std::string>();
+			std::transform(name.begin(), name.end(), name.begin(), ::toupper);
+			if (name == "START" || name == "PAUSE")
+				out_pad.button |= PAD_BUTTON_START;
+			else if (name == "A")
+				out_pad.button |= PAD_BUTTON_A;
+			else if (name == "B")
+				out_pad.button |= PAD_BUTTON_B;
+			else if (name == "X")
+				out_pad.button |= PAD_BUTTON_X;
+			else if (name == "Y")
+				out_pad.button |= PAD_BUTTON_Y;
+			else if (name == "Z")
+				out_pad.button |= PAD_TRIGGER_Z;
+			else if (name == "L")
+				out_pad.button |= PAD_TRIGGER_L;
+			else if (name == "R")
+				out_pad.button |= PAD_TRIGGER_R;
+			else if (name == "D_UP" || name == "UP" || name == "DUP")
+				out_pad.button |= PAD_BUTTON_UP;
+			else if (name == "D_DOWN" || name == "DOWN" || name == "DDOWN")
+				out_pad.button |= PAD_BUTTON_DOWN;
+			else if (name == "D_LEFT" || name == "LEFT" || name == "DLEFT")
+				out_pad.button |= PAD_BUTTON_LEFT;
+			else if (name == "D_RIGHT" || name == "RIGHT" || name == "DRIGHT")
+				out_pad.button |= PAD_BUTTON_RIGHT;
+		}
+	}
+
+	if (pad_json.contains("stick_x"))
+		out_pad.stickX = ClampU8(pad_json["stick_x"].get<int>());
+	if (pad_json.contains("stick_y"))
+		out_pad.stickY = ClampU8(pad_json["stick_y"].get<int>());
+	if (pad_json.contains("c_x"))
+		out_pad.substickX = ClampU8(pad_json["c_x"].get<int>());
+	if (pad_json.contains("c_y"))
+		out_pad.substickY = ClampU8(pad_json["c_y"].get<int>());
+	if (pad_json.contains("trigger_l"))
+		out_pad.triggerLeft = ClampU8(pad_json["trigger_l"].get<int>());
+	if (pad_json.contains("trigger_r"))
+		out_pad.triggerRight = ClampU8(pad_json["trigger_r"].get<int>());
+
+	if ((out_pad.button & PAD_TRIGGER_L) && out_pad.triggerLeft == 0)
+		out_pad.triggerLeft = 255;
+	if ((out_pad.button & PAD_TRIGGER_R) && out_pad.triggerRight == 0)
+		out_pad.triggerRight = 255;
+
+	return true;
+}
+
+void DavGCInputManip(GCPadStatus* pad_status, int controller_id)
+{
+	if (!pad_status || controller_id < 0 || controller_id >= 4)
+		return;
+	std::lock_guard<std::mutex> lk(s_pad_mutex);
+	const PadOverride& ov = s_pad_overrides[controller_id];
+	if (!ov.active)
+		return;
+	*pad_status = ov.pad;
+	pad_status->err = PAD_ERR_NONE;
+}
+
+json MakeOk(const json& id_val, const json& result)
+{
+	return json{{"id", id_val}, {"ok", true}, {"result", result}};
+}
+
+json MakeErr(const json& id_val, const std::string& code, const std::string& message)
+{
+	return json{{"id", id_val}, {"ok", false}, {"error", {{"code", code}, {"message", message}}}};
+}
+
+bool StepFramesInternal(int frames, int& out_advanced, int timeout_ms = 60000)
+{
+	if (frames <= 0)
+	{
+		out_advanced = 0;
+		return true;
+	}
+	{
+		std::lock_guard<std::mutex> lk(s_frame_mutex);
+		s_has_cached_frame = false;
+	}
+	s_frame_cached_event.Reset();
+	s_step_done_event.Reset();
+	s_step_total = frames;
+	s_step_advanced = 0;
+	s_step_remaining.store(frames);
+	if (frames <= 2)
+		s_want_frame_cache.store(true);
+
+	RunOnHostAndWait([]() { Core::SetState(Core::CORE_RUN); });
+	bool completed = s_step_done_event.WaitFor(std::chrono::milliseconds(timeout_ms));
+	out_advanced = s_step_advanced;
+	if (!completed)
+	{
+		s_step_remaining.store(0);
+	}
+	RunOnHostAndWait([]() { Core::SetState(Core::CORE_PAUSE); });
+	return completed;
+}
+
+json HandleCommand(const json& req, bool& out_should_quit)
+{
+	out_should_quit = false;
+	json id_val = req.contains("id") ? req["id"] : json(nullptr);
+	if (!req.contains("cmd") || !req["cmd"].is_string())
+		return MakeErr(id_val, "bad_request", "Missing string field 'cmd'.");
+
+	std::string cmd = req["cmd"].get<std::string>();
+	json args = (req.contains("args") && req["args"].is_object()) ? req["args"] : json::object();
+
+	if (cmd == "ping")
+	{
+		if (!WaitUntilCoreReady(20000))
+			return MakeErr(id_val, "not_ready", "Timed out waiting for core startup.");
+		// Wait briefly for initial boot-to-pause host job to take effect if hardware just started.
+		for (int i = 0; i < 50 && Core::GetState() != Core::CORE_PAUSE; ++i)
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		return MakeOk(id_val, {
+			{"protocol", "dav-ipc-v1"},
+			{"emulator", "Ishiiruka_davoo"},
+			{"paused", Core::GetState() == Core::CORE_PAUSE},
+			{"frame", s_frame_count.load()},
+		});
+	}
+
+	if (cmd == "get_frame")
+	{
+		return MakeOk(id_val, {{"frame", s_frame_count.load()}});
+	}
+
+	if (cmd == "pause")
+	{
+		RunOnHostAndWait([]() { Core::SetState(Core::CORE_PAUSE); });
+		return MakeOk(id_val, {{"paused", true}, {"frame", s_frame_count.load()}});
+	}
+
+	if (cmd == "resume")
+	{
+		RunOnHostAndWait([]() { Core::SetState(Core::CORE_RUN); });
+		return MakeOk(id_val, {{"paused", false}, {"frame", s_frame_count.load()}});
+	}
+
+	if (cmd == "step")
+	{
+		if (!WaitUntilCoreReady(10000))
+			return MakeErr(id_val, "not_ready", "Emulation core is not ready.");
+		int frames = args.value("frames", 1);
+		if (frames < 1)
+			return MakeErr(id_val, "bad_args", "'frames' must be >= 1.");
+		int advanced = 0;
+		bool ok = StepFramesInternal(frames, advanced, std::max(30000, frames * 50));
+		if (!ok)
+			return MakeErr(id_val, "step_timeout", "Timed out waiting for step completion.");
+		return MakeOk(id_val, {{"frame", s_frame_count.load()}, {"advanced", advanced}});
+	}
+
+	if (cmd == "set_input")
+	{
+		int port = args.value("port", 0);
+		if (port < 0 || port > 3)
+			return MakeErr(id_val, "bad_args", "'port' must be in 0..3.");
+		GCPadStatus pad = {};
+		std::string err;
+		const json& pad_json = args.contains("pad") ? args["pad"] : args;
+		if (!ApplyPadJson(pad_json, pad, err))
+			return MakeErr(id_val, "bad_args", err);
+		{
+			std::lock_guard<std::mutex> lk(s_pad_mutex);
+			s_pad_overrides[port].pad = pad;
+			s_pad_overrides[port].active = true;
+		}
+		return MakeOk(id_val, {{"port", port}});
+	}
+
+	if (cmd == "clear_input")
+	{
+		int port = args.value("port", 0);
+		if (port < 0 || port > 3)
+			return MakeErr(id_val, "bad_args", "'port' must be in 0..3.");
+		{
+			std::lock_guard<std::mutex> lk(s_pad_mutex);
+			s_pad_overrides[port].active = false;
+			s_pad_overrides[port].pad = {};
+		}
+		return MakeOk(id_val, {{"port", port}});
+	}
+
+	if (cmd == "screenshot")
+	{
+		if (!args.contains("path") || !args["path"].is_string())
+			return MakeErr(id_val, "bad_args", "'path' must be a non-empty string.");
+		std::string path = args["path"].get<std::string>();
+		if (path.empty())
+			return MakeErr(id_val, "bad_args", "'path' must not be empty.");
+		File::CreateFullPath(path);
+
+		// Wait briefly in case the frame dump worker is finishing StoreLastFrame from just-completed step.
+		bool cached = false;
+		{
+			std::lock_guard<std::mutex> lk(s_frame_mutex);
+			cached = s_has_cached_frame;
+		}
+		if (!cached || s_want_frame_cache.load())
+		{
+			s_frame_cached_event.WaitFor(std::chrono::milliseconds(250));
+		}
+		{
+			std::lock_guard<std::mutex> lk(s_frame_mutex);
+			cached = s_has_cached_frame;
+		}
+
+		// If no frame has been captured yet (e.g. boot frame 0 before any step), arm capture and step.
+		for (int attempt = 0; attempt < 2 && !cached; ++attempt)
+		{
+			s_frame_cached_event.Reset();
+			s_screenshot_armed.store(true);
+			s_want_frame_cache.store(true);
+			int adv = 0;
+			StepFramesInternal(1, adv, 10000);
+			s_frame_cached_event.WaitFor(std::chrono::milliseconds(500));
+			s_screenshot_armed.store(false);
+			std::lock_guard<std::mutex> lk(s_frame_mutex);
+			cached = s_has_cached_frame;
+		}
+
+		if (cached)
+		{
+			int w = 0;
+			int h = 0;
+			bool bgra = false;
+			std::vector<u8> pixels;
+			{
+				std::lock_guard<std::mutex> lk(s_frame_mutex);
+				w = s_cached_w;
+				h = s_cached_h;
+				bgra = s_cached_bgra;
+				pixels = s_cached_pixels;
+			}
+			if (w <= 0 || h <= 0 || pixels.empty())
+				return MakeErr(id_val, "screenshot_failed", "Cached frame buffer is empty.");
+			if (!TextureToPng(pixels.data(), w * 4, path, w, h, false, bgra))
+				return MakeErr(id_val, "screenshot_failed", "TextureToPng failed writing " + path);
+			return MakeOk(id_val, {{"path", path}, {"frame", s_frame_count.load()}, {"width", w}, {"height", h}});
+		}
+
+		if (g_renderer != nullptr)
+		{
+			g_renderer->SaveScreenshot(path, true);
+			if (File::Exists(path))
+				return MakeOk(id_val, {{"path", path}, {"frame", s_frame_count.load()}});
+		}
+		return MakeErr(id_val, "screenshot_failed", "No rendered framebuffer available to capture.");
+	}
+
+	if (cmd == "read_mem")
+	{
+		if (!args.contains("addr"))
+			return MakeErr(id_val, "bad_args", "Missing 'addr'.");
+		u32 addr = 0;
+		std::string err;
+		if (!ParseAddressArg(args["addr"], addr, err))
+			return MakeErr(id_val, "bad_args", err);
+		int size = args.value("size", 4);
+		if (size <= 0 || size > 65536)
+			return MakeErr(id_val, "bad_args", "'size' must be in 1..65536.");
+		u32 offset = 0;
+		if (!ValidateMem1Range(addr, static_cast<size_t>(size), offset, err))
+			return MakeErr(id_val, "mem_error", err);
+		std::vector<u8> buf(static_cast<size_t>(size));
+		std::memcpy(buf.data(), Memory::m_pRAM + offset, buf.size());
+		return MakeOk(id_val, {
+			{"addr", StringFromFormat("0x%08X", addr)},
+			{"size", size},
+			{"hex", BytesToHex(buf.data(), buf.size())},
+		});
+	}
+
+	if (cmd == "write_mem")
+	{
+		if (!args.contains("addr") || !args.contains("hex") || !args["hex"].is_string())
+			return MakeErr(id_val, "bad_args", "'addr' and hex string 'hex' are required.");
+		u32 addr = 0;
+		std::string err;
+		if (!ParseAddressArg(args["addr"], addr, err))
+			return MakeErr(id_val, "bad_args", err);
+		std::vector<u8> bytes;
+		if (!ParseHexString(args["hex"].get<std::string>(), bytes, err))
+			return MakeErr(id_val, "bad_args", err);
+		u32 offset = 0;
+		if (!ValidateMem1Range(addr, bytes.size(), offset, err))
+			return MakeErr(id_val, "mem_error", err);
+		std::memcpy(Memory::m_pRAM + offset, bytes.data(), bytes.size());
+		if (Core::IsRunningAndStarted())
+		{
+			const u32 gc_base = 0x80000000u | offset;
+			for (size_t off = 0; off < bytes.size(); off += 32)
+				PowerPC::ppcState.iCache.Invalidate(gc_base + static_cast<u32>(off));
+			PowerPC::ppcState.iCache.Invalidate(gc_base + static_cast<u32>(bytes.size()) - 1);
+			JitInterface::ClearCache();
+		}
+		return MakeOk(id_val, {
+			{"addr", StringFromFormat("0x%08X", addr)},
+			{"size", static_cast<int>(bytes.size())},
+		});
+	}
+
+	if (cmd == "wait_until")
+	{
+		if (!WaitUntilCoreReady(10000))
+			return MakeErr(id_val, "not_ready", "Emulation core is not ready.");
+		if (!args.contains("addr") || !args.contains("value"))
+			return MakeErr(id_val, "bad_args", "'addr' and 'value' are required.");
+
+		u32 addr = 0;
+		u64 target_val = 0;
+		std::string err;
+		if (!ParseAddressArg(args["addr"], addr, err))
+			return MakeErr(id_val, "bad_args", err);
+		if (!ParseU64Arg(args["value"], target_val, err))
+			return MakeErr(id_val, "bad_args", err);
+
+		int size = args.value("size", 4);
+		if (size != 1 && size != 2 && size != 4 && size != 8)
+			return MakeErr(id_val, "bad_args", "'size' must be 1, 2, 4, or 8 for wait_until.");
+		u32 offset = 0;
+		if (!ValidateMem1Range(addr, static_cast<size_t>(size), offset, err))
+			return MakeErr(id_val, "mem_error", err);
+
+		u64 mask = 0xFFFFFFFFFFFFFFFFULL;
+		bool has_mask = false;
+		if (args.contains("mask") && !args["mask"].is_null())
+		{
+			if (!ParseU64Arg(args["mask"], mask, err))
+				return MakeErr(id_val, "bad_args", err);
+			has_mask = true;
+		}
+		std::string op = args.value("op", std::string("eq"));
+		int max_frames = args.value("max_frames", 600);
+		if (max_frames < 0)
+			max_frames = 0;
+
+		u64 initial_val = ReadMemBigEndianUint(offset, size);
+		u64 initial_masked = has_mask ? (initial_val & mask) : initial_val;
+		if (EvalWaitOp(initial_masked, target_val, op) || max_frames == 0)
+		{
+			return MakeOk(id_val, {
+				{"matched", EvalWaitOp(initial_masked, target_val, op)},
+				{"frame", s_frame_count.load()},
+				{"advanced", 0},
+				{"value", initial_masked},
+			});
+		}
+
+		{
+			std::lock_guard<std::mutex> lk(s_frame_mutex);
+			s_has_cached_frame = false;
+		}
+		s_frame_cached_event.Reset();
+		s_wait_done_event.Reset();
+		{
+			std::lock_guard<std::mutex> lk(s_wait_mutex);
+			s_wait_state = WaitUntilState{};
+			s_wait_state.active = true;
+			s_wait_state.matched = false;
+			s_wait_state.mem1_offset = offset;
+			s_wait_state.size = size;
+			s_wait_state.mask = mask;
+			s_wait_state.has_mask = has_mask;
+			s_wait_state.target_value = target_val;
+			s_wait_state.last_value = initial_masked;
+			s_wait_state.op = op;
+			s_wait_state.max_frames = max_frames;
+			s_wait_state.advanced = 0;
+		}
+		if (max_frames == 1)
+			s_want_frame_cache.store(true);
+
+		RunOnHostAndWait([]() { Core::SetState(Core::CORE_RUN); });
+		bool done = s_wait_done_event.WaitFor(std::chrono::milliseconds(std::max(30000, max_frames * 50)));
+		RunOnHostAndWait([]() { Core::SetState(Core::CORE_PAUSE); });
+
+		WaitUntilState final_state;
+		{
+			std::lock_guard<std::mutex> lk(s_wait_mutex);
+			final_state = s_wait_state;
+			s_wait_state.active = false;
+		}
+		if (!done && !final_state.matched)
+			return MakeErr(id_val, "wait_timeout", "Timed out waiting for wait_until condition.");
+
+		return MakeOk(id_val, {
+			{"matched", final_state.matched},
+			{"frame", s_frame_count.load()},
+			{"advanced", final_state.advanced},
+			{"value", final_state.last_value},
+		});
+	}
+
+	if (cmd == "load_state")
+	{
+		if (!WaitUntilCoreReady(10000))
+			return MakeErr(id_val, "not_ready", "Emulation core is not ready.");
+		if (!args.contains("path") || !args["path"].is_string())
+			return MakeErr(id_val, "bad_args", "'path' must be a string.");
+		std::string path = args["path"].get<std::string>();
+		if (!File::Exists(path))
+			return MakeErr(id_val, "not_found", "Savestate file not found: " + path);
+		bool reapply_gecko = args.value("reapply_gecko", true);
+
+		RunOnHostAndWait([&path, reapply_gecko]() {
+			State::LoadAs(path);
+			State::Flush();
+			if (reapply_gecko)
+			{
+				Gecko::ForceReinstallAndRunCodeHandler();
+				JitInterface::ClearCache();
+			}
+		}, 15000);
+
+		{
+			std::lock_guard<std::mutex> lk(s_frame_mutex);
+			s_has_cached_frame = false;
+		}
+		return MakeOk(id_val, {
+			{"path", path},
+			{"frame", s_frame_count.load()},
+			{"reapply_gecko", reapply_gecko},
+		});
+	}
+
+	if (cmd == "get_events")
+	{
+		json ev_arr = json::array();
+		{
+			std::lock_guard<std::mutex> lk(s_event_mutex);
+			for (const auto& ev : s_events)
+			{
+				ev_arr.push_back({
+					{"type", ev.type},
+					{"frame", ev.frame},
+					{"text", ev.text},
+				});
+			}
+			s_events.clear();
+		}
+		return MakeOk(id_val, {{"events", ev_arr}});
+	}
+
+	if (cmd == "quit")
+	{
+		out_should_quit = true;
+		return MakeOk(id_val, {{"quitting", true}});
+	}
+
+	return MakeErr(id_val, "unknown_cmd", "Unknown DAV IPC command: " + cmd);
+}
+
+bool SendAll(dav_socket_t sock, const std::string& data)
+{
+	size_t sent = 0;
+	while (sent < data.size())
+	{
+		int chunk = static_cast<int>(data.size() - sent);
+		int n = send(sock, data.data() + sent, chunk, 0);
+		if (n <= 0)
+			return false;
+		sent += static_cast<size_t>(n);
+	}
+	return true;
+}
+
+void ServeClient(dav_socket_t client_sock)
+{
+	std::string buffer;
+	char recv_buf[4096];
+	while (s_running.load())
+	{
+		int n = recv(client_sock, recv_buf, sizeof(recv_buf), 0);
+		if (n <= 0)
+			break;
+		buffer.append(recv_buf, static_cast<size_t>(n));
+		size_t nl = std::string::npos;
+		while ((nl = buffer.find('\n')) != std::string::npos)
+		{
+			std::string line = buffer.substr(0, nl);
+			buffer.erase(0, nl + 1);
+			if (!line.empty() && line.back() == '\r')
+				line.pop_back();
+			if (line.empty())
+				continue;
+
+			json resp;
+			bool should_quit = false;
+			try
+			{
+				json req = json::parse(line);
+				resp = HandleCommand(req, should_quit);
+			}
+			catch (const std::exception& exc)
+			{
+				resp = MakeErr(nullptr, "bad_json", exc.what());
+			}
+
+			if (!SendAll(client_sock, resp.dump() + "\n"))
+				return;
+
+			if (should_quit)
+			{
+				s_running.store(false);
+				Host_Message(WM_USER_STOP);
+				return;
+			}
+		}
+	}
+}
+
+void ServerThreadMain()
+{
+	Common::SetCurrentThreadName("DAV IPC Server");
+	dav_socket_t listen_fd = s_listen_sock.load();
+	while (s_running.load() && listen_fd != DAV_INVALID_SOCKET)
+	{
+		sockaddr_in peer = {};
+		socklen_t peer_len = sizeof(peer);
+		dav_socket_t client = accept(listen_fd, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+		if (client == DAV_INVALID_SOCKET)
+			break;
+		s_client_sock.store(client);
+		ServeClient(client);
+		CloseSocket(client);
+		s_client_sock.store(DAV_INVALID_SOCKET);
+	}
+}
+
+}  // namespace
+
+void StartServer(u16 port)
+{
+	if (s_running.load())
+		StopServer();
+
+#ifdef _WIN32
+	WSADATA wsa = {};
+	WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+
+	dav_socket_t sock = socket(AF_INET, SOCK_STREAM, 0);
+	if (sock == DAV_INVALID_SOCKET)
+	{
+		ERROR_LOG(CONSOLE, "[DAV] Failed to create IPC socket.");
+		return;
+	}
+
+	int yes = 1;
+	setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+
+	sockaddr_in addr = {};
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(port);
+	inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+	if (bind(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 || listen(sock, 4) != 0)
+	{
+		ERROR_LOG(CONSOLE, "[DAV] Failed to bind/listen on 127.0.0.1:%u", static_cast<unsigned>(port));
+		CloseSocket(sock);
+		return;
+	}
+
+	s_port.store(port);
+	s_frame_count.store(0);
+	s_step_remaining.store(0);
+	s_want_frame_cache.store(false);
+	s_screenshot_armed.store(false);
+	s_listen_sock.store(sock);
+	s_running.store(true);
+
+	Movie::SetGCInputManip(&DavGCInputManip);
+	s_server_thread = std::thread(ServerThreadMain);
+	NOTICE_LOG(CONSOLE, "[DAV] IPC server listening on 127.0.0.1:%u", static_cast<unsigned>(port));
+}
+
+void StopServer()
+{
+	bool was_running = s_running.exchange(false);
+	if (!was_running && s_listen_sock.load() == DAV_INVALID_SOCKET)
+		return;
+
+	Movie::SetGCInputManip(nullptr);
+
+	dav_socket_t client = s_client_sock.exchange(DAV_INVALID_SOCKET);
+	CloseSocket(client);
+	dav_socket_t listen_fd = s_listen_sock.exchange(DAV_INVALID_SOCKET);
+	CloseSocket(listen_fd);
+
+	s_step_done_event.Set();
+	s_wait_done_event.Set();
+	s_frame_cached_event.Set();
+
+	if (s_server_thread.joinable())
+		s_server_thread.join();
+
+	{
+		std::lock_guard<std::mutex> lk(s_pad_mutex);
+		for (auto& ov : s_pad_overrides)
+		{
+			ov.active = false;
+			ov.pad = {};
+		}
+	}
+}
+
+bool IsActive()
+{
+	return s_running.load();
+}
+
+void OnFrameEnd(bool /*video_update*/)
+{
+	if (!s_running.load())
+		return;
+
+	s_frame_count.fetch_add(1);
+
+	int rem = s_step_remaining.load();
+	if (rem > 0)
+	{
+		rem = --s_step_remaining;
+		++s_step_advanced;
+		if (rem > 0 && rem <= 2)
+			s_want_frame_cache.store(true);
+		if (rem == 0)
+		{
+			CPU::Break();
+			s_step_done_event.Set();
+		}
+	}
+
+	bool wake_wait = false;
+	{
+		std::lock_guard<std::mutex> lk(s_wait_mutex);
+		if (s_wait_state.active)
+		{
+			s_wait_state.advanced++;
+			u64 actual = ReadMemBigEndianUint(s_wait_state.mem1_offset, s_wait_state.size);
+			u64 masked = s_wait_state.has_mask ? (actual & s_wait_state.mask) : actual;
+			s_wait_state.last_value = masked;
+			bool matched = EvalWaitOp(masked, s_wait_state.target_value, s_wait_state.op);
+			int left = s_wait_state.max_frames - s_wait_state.advanced;
+			if (left > 0 && left <= 2)
+				s_want_frame_cache.store(true);
+			if (matched || s_wait_state.advanced >= s_wait_state.max_frames)
+			{
+				s_wait_state.matched = matched;
+				s_wait_state.active = false;
+				s_want_frame_cache.store(true);
+				wake_wait = true;
+			}
+		}
+	}
+	if (wake_wait)
+	{
+		CPU::Break();
+		s_wait_done_event.Set();
+	}
+}
+
+bool WantFrameCache()
+{
+	return s_running.load() && (s_want_frame_cache.load() || s_screenshot_armed.load());
+}
+
+void StoreLastFrame(const u8* data, int width, int height, int stride, bool bgra)
+{
+	if (!data || width <= 0 || height <= 0)
+		return;
+
+	const int row_bytes = width * 4;
+	std::vector<u8> copy(static_cast<size_t>(row_bytes) * static_cast<size_t>(height));
+	for (int y = 0; y < height; ++y)
+	{
+		const u8* src_row = data + static_cast<ptrdiff_t>(y) * stride;
+		std::memcpy(copy.data() + static_cast<size_t>(y) * row_bytes, src_row, static_cast<size_t>(row_bytes));
+	}
+
+	{
+		std::lock_guard<std::mutex> lk(s_frame_mutex);
+		s_cached_w = width;
+		s_cached_h = height;
+		s_cached_bgra = bgra;
+		s_cached_pixels = std::move(copy);
+		s_has_cached_frame = true;
+	}
+	if (!s_screenshot_armed.load() && s_step_remaining.load() == 0)
+		s_want_frame_cache.store(false);
+	s_frame_cached_event.Set();
+}
+
+void PushEvent(const std::string& type, const std::string& message)
+{
+	if (!s_running.load())
+		return;
+	std::lock_guard<std::mutex> lk(s_event_mutex);
+	if (s_events.size() >= MAX_EVENT_QUEUE)
+		s_events.pop_front();
+	s_events.push_back(DavEventItem{s_frame_count.load(), type, message});
+}
+
+void SetSlippiServerOverride(const std::string& url)
+{
+	std::lock_guard<std::mutex> lk(s_server_url_mutex);
+	s_slippi_server_override = url;
+	if (!url.empty())
+	{
+#ifdef _WIN32
+		_putenv_s("DAV_SLIPPI_SERVER", url.c_str());
+		_putenv_s("SLIPPI_MM_URL", url.c_str());
+#else
+		setenv("DAV_SLIPPI_SERVER", url.c_str(), 1);
+		setenv("SLIPPI_MM_URL", url.c_str(), 1);
+#endif
+	}
+}
+
+std::string GetSlippiServerOverride()
+{
+	std::lock_guard<std::mutex> lk(s_server_url_mutex);
+	return s_slippi_server_override;
+}
+
+}  // namespace DAV

@@ -7,6 +7,7 @@ set(SRCS	ActionReplay.cpp
 			ConfigManager.cpp
 			Core.cpp
 			CoreTiming.cpp
+			DAV/DavIpc.cpp
 			DSPEmulator.cpp
 			ec_wii.cpp
 			GeckoCodeConfig.cpp

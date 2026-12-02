@@ -313,6 +313,12 @@ void RunCodeHandler()
 	}
 }
 
+void ForceReinstallAndRunCodeHandler()
+{
+	code_handler_installed = false;
+	RunCodeHandler();
+}
+
 u32 GetGctLength()
 {
 	std::lock_guard<std::mutex> lk(active_codes_lock);

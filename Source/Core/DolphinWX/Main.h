@@ -56,6 +56,12 @@ private:
 	bool m_hide_seekbar = false;
 	bool m_prev_seekbar = false;
 	bool m_enable_cout = false;
+	bool m_select_dav_ipc = false;
+	bool m_select_dav_slippi_server = false;
+	bool m_select_savestate = false;
+	long m_dav_ipc_port = 0;
+	wxString m_dav_slippi_server;
+	wxString m_savestate_file;
 	wxString m_confirm_setting;
 	wxString m_video_backend_name;
 	wxString m_audio_emulation_name;

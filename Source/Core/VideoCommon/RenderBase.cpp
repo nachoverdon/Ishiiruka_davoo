@@ -38,6 +38,7 @@
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
+#include "Core/DAV/DavIpc.h"
 #include "Core/Host.h"
 #include "Core/Movie.h"
 #include "Core/FifoPlayer/FifoRecorder.h"
@@ -885,7 +886,7 @@ void Renderer::Swap(u32 xfbAddr, u32 fbWidth, u32 fbStride, u32 fbHeight, const 
 
 bool Renderer::IsFrameDumping()
 {
-	if (m_screenshot_request.IsSet())
+	if (m_screenshot_request.IsSet() || DAV::WantFrameCache())
 		return true;
 
 #if defined(HAVE_LIBAV) || defined(_WIN32)
@@ -976,6 +977,11 @@ void Renderer::RunFrameDumps()
 			// Reset settings
 			m_screenshot_name.clear();
 			m_screenshot_completed.Set();
+		}
+
+		if (DAV::WantFrameCache())
+		{
+			DAV::StoreLastFrame(config.data, config.width, config.height, config.stride, config.bgra);
 		}
 
 		if (SConfig::GetInstance().m_DumpFrames)

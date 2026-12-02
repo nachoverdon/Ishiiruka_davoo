@@ -35,6 +35,7 @@
 #include "Core/Analytics.h"
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
+#include "Core/DAV/DavIpc.h"
 #include "Core/HW/Wiimote.h"
 #include "Core/Host.h"
 #include "Core/Movie.h"
@@ -143,6 +144,14 @@ bool DolphinApp::OnInit()
 		SConfig::GetInstance().m_strVideoBackend = WxStrToStr(m_video_backend_name);
 	if (m_select_slippi_spectator_port && m_slippi_spectator_port >= 1024 && m_slippi_spectator_port < 65536)
 		SConfig::GetInstance().m_spectator_local_port = m_slippi_spectator_port;
+	if (m_select_dav_slippi_server && !m_dav_slippi_server.empty())
+		DAV::SetSlippiServerOverride(WxStrToStr(m_dav_slippi_server));
+	if (m_select_dav_ipc && m_dav_ipc_port > 0 && m_dav_ipc_port < 65536)
+	{
+		SConfig::GetInstance().bBootToPause = true;
+		SConfig::GetInstance().bConfirmStop = false;
+		DAV::StartServer(static_cast<u16>(m_dav_ipc_port));
+	}
 
 #ifdef IS_PLAYBACK
 	// Fallback to a default config file path if the user fails to provide one
@@ -333,6 +342,9 @@ void DolphinApp::OnInitCmdLine(wxCmdLineParser &parser)
 	     wxCMD_LINE_PARAM_OPTIONAL},
 #endif
 	    {wxCMD_LINE_OPTION, "m", "movie", "Play a movie file", wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL},
+	    {wxCMD_LINE_OPTION, "s", "savestate", "Load savestate file on boot", wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL},
+	    {wxCMD_LINE_OPTION, nullptr, "dav-ipc", "Start DAV TCP JSON-Lines IPC server on port", wxCMD_LINE_VAL_NUMBER, wxCMD_LINE_PARAM_OPTIONAL},
+	    {wxCMD_LINE_OPTION, nullptr, "dav-slippi-server", "Override Slippi server URL", wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL},
 	    {wxCMD_LINE_OPTION, "u", "user", "User folder path", wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL},
 	    {wxCMD_LINE_NONE, nullptr, nullptr, nullptr, wxCMD_LINE_VAL_NONE, 0}};
 
@@ -402,6 +414,9 @@ bool DolphinApp::OnCmdLineParsed(wxCmdLineParser &parser)
 	m_select_output_directory = parser.Found("output-directory", &m_output_directory);
 	m_select_output_filename_base = parser.Found("output-filename-base", &m_output_filename_base);
 	m_play_movie = parser.Found("movie", &m_movie_file);
+	m_select_savestate = parser.Found("savestate", &m_savestate_file);
+	m_select_dav_ipc = parser.Found("dav-ipc", &m_dav_ipc_port);
+	m_select_dav_slippi_server = parser.Found("dav-slippi-server", &m_dav_slippi_server);
 	parser.Found("user", &m_user_path);
 
 	return true;
@@ -459,6 +474,9 @@ void DolphinApp::AfterInit()
 		else if (m_confirm_setting.Upper() == "FALSE")
 			SConfig::GetInstance().bConfirmStop = false;
 	}
+
+	if (m_select_savestate && !m_savestate_file.empty())
+		Core::SetStateFileName(WxStrToStr(m_savestate_file));
 
 	if (m_play_movie && !m_movie_file.empty())
 	{
@@ -565,6 +583,7 @@ void DolphinApp::OnEndSession(wxCloseEvent &event)
 
 int DolphinApp::OnExit()
 {
+	DAV::StopServer();
 	Core::Shutdown();
 	UICommon::Shutdown();
 

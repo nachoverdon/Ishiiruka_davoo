@@ -8,6 +8,7 @@
 #include "Common/MsgHandler.h"
 #include "Common/StringUtil.h"
 #include "Common/Logging/Log.h"
+#include "Core/DAV/DavIpc.h"
 #include "Core/HLE/HLE_OS.h"
 #include "Core/HW/Memmap.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -25,6 +26,7 @@ void HLE_OSPanic()
 
 	PanicAlert("OSPanic: %s: %s", Error.c_str(), Msg.c_str());
 	ERROR_LOG(OSREPORT, "%08x->%08x| OSPanic: %s: %s", LR, PC, Error.c_str(), Msg.c_str());
+	DAV::PushEvent("ospanic", StringFromFormat("%08x->%08x| OSPanic: %s: %s", LR, PC, Error.c_str(), Msg.c_str()));
 
 	NPC = LR;
 }
@@ -45,6 +47,7 @@ void HLE_GeneralDebugPrint()
 
 	//PanicAlert("(%08x->%08x) %s", LR, PC, ReportMessage.c_str());
 	NOTICE_LOG(OSREPORT, "%08x->%08x| %s", LR, PC, ReportMessage.c_str());
+	DAV::PushEvent("osreport", StringFromFormat("%08x->%08x| %s", LR, PC, ReportMessage.c_str()));
 }
 
 // __write_console is slightly abnormal
@@ -56,6 +59,7 @@ void HLE_write_console()
 
 	//PanicAlert("(%08x->%08x) %s", LR, PC, ReportMessage.c_str());
 	NOTICE_LOG(OSREPORT, "%08x->%08x| %s", LR, PC, ReportMessage.c_str());
+	DAV::PushEvent("osreport", StringFromFormat("%08x->%08x| %s", LR, PC, ReportMessage.c_str()));
 }
 
 void GetStringVA(std::string& _rOutBuffer, u32 strReg)

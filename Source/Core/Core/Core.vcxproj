@@ -152,6 +152,7 @@
     <ClCompile Include="DSP\Jit\DSPJitRegCache.cpp" />
     <ClCompile Include="DSP\Jit\DSPJitUtil.cpp" />
     <ClCompile Include="DSP\LabelMap.cpp" />
+    <ClCompile Include="DAV\DavIpc.cpp" />
     <ClCompile Include="ec_wii.cpp" />
     <ClCompile Include="FifoPlayer\FifoAnalyzer.cpp" />
     <ClCompile Include="FifoPlayer\FifoDataFile.cpp" />
@@ -354,6 +355,7 @@
     <ClInclude Include="Debugger\Dump.h" />
     <ClInclude Include="Debugger\GCELF.h" />
     <ClInclude Include="Debugger\PPCDebugInterface.h" />
+    <ClInclude Include="DAV\DavIpc.h" />
     <ClInclude Include="DSPEmulator.h" />
     <ClInclude Include="DSP\DSPAssembler.h" />
     <ClInclude Include="DSP\DSPDisassembler.h" />
