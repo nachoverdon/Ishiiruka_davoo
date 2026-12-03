@@ -2,7 +2,7 @@ name: Upload Latest Artifacts to Release
 
 on:
   release:
-    types: [released, published]
+    types: [released]
 
 permissions:
   contents: write
