@@ -99,6 +99,7 @@ jobs:
         with:
           toolchain: ${{ steps.rust_ver.outputs.rust_ver }}  # Pin to our specific Rust version.
           rustflags: ""  # Disable default injection of warnings = errors.
+          cache: false
       - name: "Cache Rust dependencies"
         uses: Swatinem/rust-cache@v2
         with:
@@ -272,6 +273,10 @@ jobs:
         with:
           toolchain: ${{ steps.rust_ver.outputs.rust_ver }}  # Pin to our specific Rust version.
           rustflags: ""  # Disable default injection of warnings = errors.
+          cache: false
+      - name: "Export Rust sysroot library path"
+        shell: bash
+        run: echo "LD_LIBRARY_PATH=$(rustc --print sysroot)/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - name: "Cache Rust dependencies"
         uses: Swatinem/rust-cache@v2
         with:
@@ -380,6 +385,7 @@ jobs:
         with:
           toolchain: ${{ steps.rust_ver.outputs.rust_ver }}  # Pin to our specific Rust version.
           rustflags: ""  # Disable default injection of warnings = errors.
+          cache: false
       - name: "Cache Rust dependencies"
         uses: Swatinem/rust-cache@v2
         with:
