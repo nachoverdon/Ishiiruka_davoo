@@ -2,6 +2,9 @@
 # build-linux.sh
 
 CMAKE_FLAGS='-DLINUX_LOCAL_DEV=true'
+if command -v ccache >/dev/null 2>&1; then
+    CMAKE_FLAGS+=' -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache'
+fi
 
 PLAYBACK_CODES_PATH="./Data/PlaybackGeckoCodes/"
 

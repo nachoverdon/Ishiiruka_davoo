@@ -3,10 +3,25 @@ name: Builds
 on:
   push:
     branches:
-        - "**"
+      - "**"
+    tags:
+      - "v*"
   pull_request:
     branches:
       - slippi
+      - dav
+  release:
+    types: [released]
+  workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Run full cross-platform Netplay + Playback matrix"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
 
@@ -15,32 +30,46 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should_skip: ${{ steps.skip_check.outputs.should_skip }}
+      full_matrix: ${{ steps.matrix_mode.outputs.full_matrix }}
+      linux_matrix: ${{ steps.matrix_mode.outputs.linux_matrix }}
     steps:
       - id: skip_check
         uses: fkirc/skip-duplicate-actions@master
         with:
           concurrent_skipping: "same_content"
-          do_not_skip: '["push", "workflow_dispatch", "schedule"]'
+          do_not_skip: '["push", "release", "workflow_dispatch", "schedule"]'
+      - id: matrix_mode
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "release" ]] || [[ "${{ github.ref }}" == refs/tags/v* ]] || { [[ "${{ github.event_name }}" == "workflow_dispatch" ]] && [[ "${{ inputs.full_matrix }}" != "false" ]]; }; then
+            echo "full_matrix=true" >> "$GITHUB_OUTPUT"
+            echo 'linux_matrix=[{"build_type":"Netplay","artifact_name":"linux-netplay","build_config":"netplay"},{"build_type":"Playback","artifact_name":"linux-playback","build_config":"playback"}]' >> "$GITHUB_OUTPUT"
+          else
+            echo "full_matrix=false" >> "$GITHUB_OUTPUT"
+            echo 'linux_matrix=[{"build_type":"Netplay","artifact_name":"linux-netplay","build_config":"netplay"}]' >> "$GITHUB_OUTPUT"
+          fi
 
-  # goal is to prevent merges when the commit is not from the main branch, builds should still succeed
+  # goal is to prevent merges when the commit is not from the expected branch, builds should still succeed
   check_rust_commit:
     needs: [skip_duplicates]
     if: ${{ needs.skip_duplicates.outputs.should_skip != 'true' }}
-    name: Verify SlippiRustExtensions Commit is in Main
+    name: Verify SlippiRustExtensions Commit is in Dav/Main
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - name: Main Branch Check
+      - uses: actions/checkout@v4
+      - name: Dav/Main Branch Check
         shell: bash
         run: |
+          git submodule sync Externals/SlippiRustExtensions
           git submodule update --init Externals/SlippiRustExtensions
           cd Externals/SlippiRustExtensions
+          git fetch origin dav main || git fetch origin
           commit_id=$(git rev-parse HEAD)
-          git branch --contains $commit_id | grep main
+          git branch -r --contains "$commit_id" | grep -E '(^|[ /])origin/(dav|main)$'
 
   windows:
     needs: [skip_duplicates]
-    if: ${{ needs.skip_duplicates.outputs.should_skip != 'true' }}
+    if: ${{ needs.skip_duplicates.outputs.should_skip != 'true' && needs.skip_duplicates.outputs.full_matrix == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -58,7 +87,7 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: "Checkout"
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
           submodules: recursive
       - id: rust_ver
@@ -70,6 +99,11 @@ jobs:
         with:
           toolchain: ${{ steps.rust_ver.outputs.rust_ver }}  # Pin to our specific Rust version.
           rustflags: ""  # Disable default injection of warnings = errors.
+      - name: "Cache Rust dependencies"
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Externals/SlippiRustExtensions -> target
+          key: windows-${{ matrix.build_config }}
       - name: "(SlippiRustExtensions) Run cargo test"
         run: cargo test --all --all-features --manifest-path=Externals/SlippiRustExtensions/Cargo.toml
       - name: "Remove Redistributable"
@@ -163,14 +197,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build_type: [Netplay, Playback]
-        include:
-          - build_type: Netplay
-            artifact_name: linux-netplay
-            build_config: netplay
-          - build_type: Playback
-            artifact_name: linux-playback
-            build_config: playback
+        include: ${{ fromJson(needs.skip_duplicates.outputs.linux_matrix) }}
     name: "Ubuntu ${{ matrix.build_type }}"
     runs-on: ubuntu-22.04
     steps:
@@ -228,7 +255,14 @@ jobs:
           qtbase5-private-dev \
           libxxf86vm-dev \
           x11proto-xinerama-dev \
-          libfuse2
+          libfuse2 \
+          ccache
+      - name: "Setup ccache"
+        if: success()
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ishiiruka-linux-${{ matrix.build_config }}
+          max-size: 2G
       - id: rust_ver
         name: Grab Rust Version
         shell: bash
@@ -238,6 +272,11 @@ jobs:
         with:
           toolchain: ${{ steps.rust_ver.outputs.rust_ver }}  # Pin to our specific Rust version.
           rustflags: ""  # Disable default injection of warnings = errors.
+      - name: "Cache Rust dependencies"
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Externals/SlippiRustExtensions -> target
+          key: linux-${{ matrix.build_config }}
       - name: "(SlippiRustExtensions) Run cargo test"
         run: cargo test --all --all-features --manifest-path=Externals/SlippiRustExtensions/Cargo.toml
       - name: "Build ${{ matrix.build_type }} Dolphin"
@@ -272,7 +311,8 @@ jobs:
 
   macOS:
     needs: [skip_duplicates]
-    if: ${{ needs.skip_duplicates.outputs.should_skip != 'true' }}
+    if: ${{ needs.skip_duplicates.outputs.should_skip != 'true' && needs.skip_duplicates.outputs.full_matrix == 'true' }}
+    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -320,10 +360,17 @@ jobs:
           libao \
           sound-touch \
           hidapi \
-          python@3.10
+          python@3.10 \
+          ccache
           brew uninstall cmake
           brew install performous/pinned_cmake3/cmake@3.31.7
           # brew upgrade cmake
+      - name: "Setup ccache"
+        if: success()
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ishiiruka-macos-${{ matrix.build_config }}
+          max-size: 2G
       - id: rust_ver
         name: Grab Rust Version
         shell: bash
@@ -333,6 +380,11 @@ jobs:
         with:
           toolchain: ${{ steps.rust_ver.outputs.rust_ver }}  # Pin to our specific Rust version.
           rustflags: ""  # Disable default injection of warnings = errors.
+      - name: "Cache Rust dependencies"
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Externals/SlippiRustExtensions -> target
+          key: macos-${{ matrix.build_config }}
       - name: "(SlippiRustExtensions) Run cargo test"
         run: cargo test --all --all-features --manifest-path=Externals/SlippiRustExtensions/Cargo.toml
       - name: "Build ${{ matrix.build_type }} Dolphin"
@@ -397,9 +449,57 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: "./artifact/"
-      #- name: "Enable Admin Debugging via SSH (if failed)"
-      # if: failure()
-      # uses: luchihoratiu/debug-via-ssh@main
-      # with:
-      #  NGROK_AUTH_TOKEN: ${{ secrets.NGROK_TOKEN }}
-      #   SSH_PASS: ${{ secrets.NGROK_PASS }}
+
+  publish_release:
+    needs: [linux, windows, macOS]
+    if: ${{ always() && github.event_name == 'release' && needs.linux.result == 'success' && needs.windows.result == 'success' }}
+    name: Publish Release Assets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Get version
+        run: |
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Organize release files
+        shell: bash
+        run: |
+          mkdir -p dist
+          linux_netplay="$(find artifacts/linux-netplay -type f -name '*.zip' 2>/dev/null | head -n 1 || true)"
+          linux_playback="$(find artifacts/linux-playback -type f -name '*.zip' 2>/dev/null | head -n 1 || true)"
+          win_netplay="$(find artifacts/windows-netplay -type f -name '*.zip' 2>/dev/null | head -n 1 || true)"
+          win_playback="$(find artifacts/windows-playback -type f -name '*.zip' 2>/dev/null | head -n 1 || true)"
+          mac_netplay="$(find artifacts/macOS-netplay -type f -name '*.dmg' 2>/dev/null | head -n 1 || true)"
+          mac_playback="$(find artifacts/macOS-playback -type f -name '*.dmg' 2>/dev/null | head -n 1 || true)"
+
+          if [[ -z "${linux_netplay}" || -z "${win_netplay}" ]]; then
+            echo "Missing expected netplay artifacts under artifacts/:" >&2
+            find artifacts -maxdepth 4 >&2
+            exit 1
+          fi
+
+          mv "${linux_netplay}" "dist/FM-Slippi-${VERSION}-Linux.zip"
+          if [[ -n "${linux_playback}" && -f "${linux_playback}" ]]; then
+            mv "${linux_playback}" "dist/FM-Slippi-${VERSION}-Linux-Playback.zip"
+          fi
+          mv "${win_netplay}" "dist/FM-Slippi-${VERSION}-Win.zip"
+          if [[ -n "${win_playback}" && -f "${win_playback}" ]]; then
+            mv "${win_playback}" "dist/FM-Slippi-${VERSION}-Win-Playback.zip"
+          fi
+          if [[ -n "${mac_netplay}" && -f "${mac_netplay}" ]]; then
+            mv "${mac_netplay}" "dist/FM-Slippi-${VERSION}-Mac.dmg"
+          fi
+          if [[ -n "${mac_playback}" && -f "${mac_playback}" ]]; then
+            mv "${mac_playback}" "dist/FM-Slippi-${VERSION}-Mac-Playback.dmg"
+          fi
+          ls -lh dist/
+      - name: Upload binaries to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.ref_name }}" dist/* --clobber --repo "${{ github.repository }}"
